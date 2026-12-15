@@ -330,6 +330,7 @@ there can still override).
 | `services.postgresql` role/database/extension | `database.createLocally` | plus an hba rule for the app's TCP connection |
 | `services.nginx` vhost | only when `nginx.enable = true` | single reverse-proxy location, ACME optional |
 | `services.nginx` | never touched otherwise | your `services.nginx` (or Caddy) stays exactly as you configured it |
+| `environment.systemPackages` (`opennutrition-tools`) | only when `installTools = true` | CLI wrappers (`opennutrition-seed`, `-invite`, `-import-*`, …) on `PATH` |
 
 <span id="systemd-hardening"></span>
 The server unit runs under the module's shared sandbox: `NoNewPrivileges`, `ProtectSystem=strict`,
@@ -364,6 +365,7 @@ All options live under `services.opennutrition`.
 | `trustProxy` | `bool` | `true` | Let the rate limits read the client address from the headers a proxy sets. Defaults to true because a NixOS deployment always fronts the server with a proxy; set false only if the port is directly reachable, where those headers could be spoofed. |
 | `registerLimitPerHour` | `ints.unsigned` | `5` | New accounts per IP and hour. |
 | `reminders` | `bool` | `true` | Run the in-process reminder loops (fasting, water, supplements, weekly summary). |
+| `installTools` | `bool` | `false` | Add `opennutrition-tools` (`opennutrition-seed`, `-invite`, `-import-*`, …) to `environment.systemPackages`. |
 | `environment` | `attrsOf str` | `{ }` | Extra environment variables on the unit — the escape hatch for variables the module doesn't manage yet. On a conflict the module's value wins. Mutually exclusive with `environmentFile`. |
 | `environmentFile` | `str` | `""` | Path to an env file (`KEY=VALUE` per line) read by the unit via systemd `EnvironmentFile=`. Mutually exclusive with `environment`. |
 
@@ -505,6 +507,61 @@ the app's own defaults apply.
 exactly as you write them (see [Extra environment variables](#extra-environment-variables)).
 
 ## 7. Data, backups and updates
+
+### Seeding and importing food data
+
+The `opennutrition-tools` wrappers (`opennutrition-seed`, `opennutrition-import-usda`,
+`opennutrition-import-off`, `opennutrition-invite`, …) are not installed on `PATH` by default.
+Enable them temporarily during initial setup:
+
+```nix
+services.opennutrition.installTools = true;
+```
+
+Because interactive shells do not inherit the systemd unit's environment or `LoadCredential`
+secret, export `DATABASE_URL` (and `PGPASSWORD` when using `database.passwordFile`) when running
+the tools.
+
+**Seed the bundled baseline data** (USDA Foundation Foods + NIH DSLD supplement labels):
+
+```bash
+ssh root@nix-host '
+  set -euo pipefail
+  export DATABASE_URL="postgres://opennutrition@127.0.0.1:5432/opennutrition"
+  export PGPASSWORD="$(cat /run/agenix/opennutrition-db)"
+  opennutrition-seed
+'
+```
+
+**Import USDA FoodData Central datasets** (download and unpack locally, copy to a temp directory
+on the host, import, and clean up):
+
+```bash
+wget https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_sr_legacy_food_json_2018-04.zip
+wget https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_survey_food_json_2024-10-31.zip
+
+unzip FoodData_Central_sr_legacy_food_json_2018-04.zip
+unzip FoodData_Central_survey_food_json_2024-10-31.zip
+
+tmpdir=$(ssh root@nix-host 'mktemp -d')
+scp ./FoodData_Central_sr_legacy_food_json_2018-04.json root@nix-host:"${tmpdir}/"
+scp ./surveyDownload.json root@nix-host:"${tmpdir}/"
+
+ssh root@nix-host "
+  set -euo pipefail
+  export DATABASE_URL='postgres://opennutrition@127.0.0.1:5432/opennutrition'
+  export PGPASSWORD=\"\$(cat /run/agenix/opennutrition-db)\"
+  opennutrition-import-usda '${tmpdir}/FoodData_Central_sr_legacy_food_json_2018-04.json'
+  opennutrition-import-usda '${tmpdir}/surveyDownload.json'
+  rm -rf '${tmpdir}'
+"
+```
+
+Once seeding and imports are complete, set `services.opennutrition.installTools = false;` and
+rebuild to take the one-off tools back off `PATH` (migrations continue to run automatically on
+boot).
+
+### Backups and updates
 
 The PostgreSQL database (local mode) lives in `/var/lib/postgresql/<version>` and the retained uploads in
 `/var/lib/opennutrition/uploads` (by default nothing is kept — photos are deleted right away unless a user

@@ -191,6 +191,12 @@
                       c.systemd.services.opennutrition-migrate.environment.DATABASE_URL or "<missing>"
                     );
                 }
+                {
+                  label = "tools are not installed by default";
+                  ok =
+                    c:
+                    !(builtins.elem c.services.opennutrition.package.opennutrition-tools c.environment.systemPackages);
+                }
               ];
             }
 
@@ -556,6 +562,24 @@
                 {
                   label = "the port is open";
                   ok = c: builtins.elem 3000 c.networking.firewall.allowedTCPPorts;
+                }
+              ];
+            }
+
+            # Optional CLI tools on PATH.
+            {
+              label = "installTools";
+              modules = [
+                (opennutritionConfig {
+                  installTools = true;
+                })
+              ];
+              expect = [
+                {
+                  label = "opennutrition-tools is added to systemPackages";
+                  ok =
+                    c:
+                    builtins.elem c.services.opennutrition.package.opennutrition-tools c.environment.systemPackages;
                 }
               ];
             }

@@ -377,6 +377,17 @@ in
       '';
     };
 
+    installTools = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Add `opennutrition-tools` (`opennutrition-seed`, `opennutrition-invite`,
+        `opennutrition-import-*`, etc.) to `environment.systemPackages`. Useful
+        during initial setup for seeding and importing food databases; can be
+        disabled afterward to keep them off PATH.
+      '';
+    };
+
     environment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -814,6 +825,10 @@ in
           };
 
           networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];
+
+          environment.systemPackages = lib.mkIf cfg.installTools [
+            packages.opennutrition-tools
+          ];
 
           # The migrations oneshot: the same package.json script the Docker
           # tools image runs (`npm run db:migrate`), before the server starts.
