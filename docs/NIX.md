@@ -282,7 +282,7 @@ applies:
 | --- | --- | --- |
 | Single-box | *(nothing set)* | Password-free `trust` for `127.0.0.1` — zero-config, suitable for a single-user box. Never expose port 5432 beyond localhost in this mode. |
 | Convenience password | `database.password = "…"` | The module stores an SCRAM verifier on the role at activation and scram-sha-256 becomes the localhost hba method. The password is visible in the Nix store and the unit file. |
-| Managed secret | `database.passwordFile = "/run/agenix/opennutrition-db"` | The password lives in an env-format file (`PGPASSWORD=…` — a sops-nix template or agenix secret). The app reads it as `PGPASSWORD`; the boot-time oneshot that stores the role's verifier runs as the `postgres` user, so that user must be able to read the file. |
+| Managed secret | `database.passwordFile = "/run/agenix/opennutrition-db"` | The password lives in a secret file (e.g. an agenix secret) and is passed via systemd `LoadCredential` to the server, migrations, and role-password oneshot, so only `root` needs read access to the file. |
 
 For a database elsewhere: `database.createLocally = false;` and a full
 `database.url = "postgres://user:pass@host:5432/db";`. The migrations oneshot runs in this mode too.
@@ -376,7 +376,7 @@ All options live under `services.opennutrition`.
 | `database.user` | `str` | `opennutrition` | Local database role name (also the peer-auth identity over the socket). |
 | `database.url` | `str` | `""` | Full `DATABASE_URL` for an external database. Mutually exclusive with `createLocally`. |
 | `database.password` | `str` | `""` | Password for the local role — visible in the Nix store and the unit file. Empty keeps single-box `trust` for `127.0.0.1`. |
-| `database.passwordFile` | `str` | `""` | Env-format file (`PGPASSWORD=…`) holding the password; the app reads it as `PGPASSWORD` and the boot-time oneshot runs as the `postgres` user, which must be able to read it. Mutually exclusive with `password`. |
+| `database.passwordFile` | `str` | `""` | File containing the raw password; loaded via systemd `LoadCredential` (`db-password`) for the server, migrations, and role-password oneshot. Mutually exclusive with `password`. |
 | `database.poolMax` | `ints.unsigned` | `10` | Max PostgreSQL connections per server process. |
 | `database.runMigrations` | `bool` | `true` | Apply the drizzle migrations from a oneshot service before the server starts. |
 

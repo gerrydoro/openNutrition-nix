@@ -33,6 +33,11 @@
           expected: actual:
           if actual == expected then true else "expected ${toString expected}, got ${toString actual}";
 
+        # Expected pg_hba.conf line for the scenario's configured database/role.
+        localAuthLine =
+          c: method:
+          "host ${c.services.opennutrition.database.name} ${c.services.opennutrition.database.user} 127.0.0.1/32 ${method}";
+
         # A NixOS config that enables the module with the given options — one
         # shape every scenario uses, so a scenario is only its differences from
         # the default.
@@ -151,7 +156,7 @@
                 }
                 {
                   label = "no password means localhost trust";
-                  ok = c: lib.hasInfix "host all all 127.0.0.1/32 trust" c.services.postgresql.authentication;
+                  ok = c: lib.hasInfix (localAuthLine c "trust") c.services.postgresql.authentication;
                 }
                 {
                   label = "no db-password unit without a password";
@@ -244,7 +249,7 @@
                 }
                 {
                   label = "scram-sha-256 becomes the localhost method";
-                  ok = c: lib.hasInfix "host all all 127.0.0.1/32 scram-sha-256" c.services.postgresql.authentication;
+                  ok = c: lib.hasInfix (localAuthLine c "scram-sha-256") c.services.postgresql.authentication;
                 }
                 {
                   label = "the password oneshot is created";
@@ -267,8 +272,7 @@
             }
 
             # A passwordFile: the password stays out of the store. The URL has
-            # none, the unit reads PGPASSWORD from the file, and the oneshot
-            # reads the same file as the postgres user.
+            # none, and the units receive the secret via LoadCredential.
             {
               label = "database passwordFile";
               modules = [
@@ -286,19 +290,22 @@
                     );
                 }
                 {
-                  label = "the unit reads the password file";
+                  label = "the server loads the password credential";
                   ok =
                     c:
-                    builtins.elem "/run/agenix/opennutrition-db" c.systemd.services.opennutrition.serviceConfig.EnvironmentFile;
+                    builtins.elem "db-password:/run/agenix/opennutrition-db" c.systemd.services.opennutrition.serviceConfig.LoadCredential;
                 }
                 {
-                  label = "the oneshot reads the same file";
+                  label = "the migrations unit loads the password credential";
                   ok =
                     c:
-                    differs "/run/agenix/opennutrition-db" (
-                      c.systemd.services.opennutrition-db-password.environment.OPENNUTRITION_DB_PASSWORD_FILE
-                        or "<missing>"
-                    );
+                    builtins.elem "db-password:/run/agenix/opennutrition-db" c.systemd.services.opennutrition-migrate.serviceConfig.LoadCredential;
+                }
+                {
+                  label = "the oneshot loads the password credential";
+                  ok =
+                    c:
+                    builtins.elem "db-password:/run/agenix/opennutrition-db" c.systemd.services.opennutrition-db-password.serviceConfig.LoadCredential;
                 }
               ];
             }
