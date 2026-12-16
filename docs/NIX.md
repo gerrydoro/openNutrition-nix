@@ -282,7 +282,7 @@ applies:
 | --- | --- | --- |
 | Single-box | *(nothing set)* | Password-free `trust` for `127.0.0.1` — zero-config, suitable for a single-user box. Never expose port 5432 beyond localhost in this mode. |
 | Convenience password | `database.password = "…"` | The module stores an SCRAM verifier on the role at activation and scram-sha-256 becomes the localhost hba method. The password is visible in the Nix store and the unit file. |
-| Managed secret | `database.passwordFile = "/run/agenix/opennutrition-db"` | The password lives in an env-format file (`PGPASSWORD=…` — a sops-nix template or agenix secret). The app reads it as `PGPASSWORD`; the boot-time oneshot that stores the role's verifier runs as the `postgres` user, so that user must be able to read the file. |
+| Managed secret | `database.passwordFile = "/run/agenix/opennutrition-db"` | The password lives in a secret file (e.g. an agenix secret) and is passed via systemd `LoadCredential` to the server, migrations, and role-password oneshot, so only `root` needs read access to the file. |
 
 For a database elsewhere: `database.createLocally = false;` and a full
 `database.url = "postgres://user:pass@host:5432/db";`. The migrations oneshot runs in this mode too.
@@ -330,6 +330,7 @@ there can still override).
 | `services.postgresql` role/database/extension | `database.createLocally` | plus an hba rule for the app's TCP connection |
 | `services.nginx` vhost | only when `nginx.enable = true` | single reverse-proxy location, ACME optional |
 | `services.nginx` | never touched otherwise | your `services.nginx` (or Caddy) stays exactly as you configured it |
+| `environment.systemPackages` (`opennutrition-tools`) | only when `installTools = true` | CLI wrappers (`opennutrition-seed`, `-invite`, `-import-*`, …) on `PATH` |
 
 <span id="systemd-hardening"></span>
 The server unit runs under the module's shared sandbox: `NoNewPrivileges`, `ProtectSystem=strict`,
@@ -364,6 +365,7 @@ All options live under `services.opennutrition`.
 | `trustProxy` | `bool` | `true` | Let the rate limits read the client address from the headers a proxy sets. Defaults to true because a NixOS deployment always fronts the server with a proxy; set false only if the port is directly reachable, where those headers could be spoofed. |
 | `registerLimitPerHour` | `ints.unsigned` | `5` | New accounts per IP and hour. |
 | `reminders` | `bool` | `true` | Run the in-process reminder loops (fasting, water, supplements, weekly summary). |
+| `installTools` | `bool` | `false` | Add `opennutrition-tools` (`opennutrition-seed`, `-invite`, `-import-*`, …) to `environment.systemPackages`. |
 | `environment` | `attrsOf str` | `{ }` | Extra environment variables on the unit — the escape hatch for variables the module doesn't manage yet. On a conflict the module's value wins. Mutually exclusive with `environmentFile`. |
 | `environmentFile` | `str` | `""` | Path to an env file (`KEY=VALUE` per line) read by the unit via systemd `EnvironmentFile=`. Mutually exclusive with `environment`. |
 
@@ -376,7 +378,7 @@ All options live under `services.opennutrition`.
 | `database.user` | `str` | `opennutrition` | Local database role name (also the peer-auth identity over the socket). |
 | `database.url` | `str` | `""` | Full `DATABASE_URL` for an external database. Mutually exclusive with `createLocally`. |
 | `database.password` | `str` | `""` | Password for the local role — visible in the Nix store and the unit file. Empty keeps single-box `trust` for `127.0.0.1`. |
-| `database.passwordFile` | `str` | `""` | Env-format file (`PGPASSWORD=…`) holding the password; the app reads it as `PGPASSWORD` and the boot-time oneshot runs as the `postgres` user, which must be able to read it. Mutually exclusive with `password`. |
+| `database.passwordFile` | `str` | `""` | File containing the raw password; loaded via systemd `LoadCredential` (`db-password`) for the server, migrations, and role-password oneshot. Mutually exclusive with `password`. |
 | `database.poolMax` | `ints.unsigned` | `10` | Max PostgreSQL connections per server process. |
 | `database.runMigrations` | `bool` | `true` | Apply the drizzle migrations from a oneshot service before the server starts. |
 
@@ -505,6 +507,61 @@ the app's own defaults apply.
 exactly as you write them (see [Extra environment variables](#extra-environment-variables)).
 
 ## 7. Data, backups and updates
+
+### Seeding and importing food data
+
+The `opennutrition-tools` wrappers (`opennutrition-seed`, `opennutrition-import-usda`,
+`opennutrition-import-off`, `opennutrition-invite`, …) are not installed on `PATH` by default.
+Enable them temporarily during initial setup:
+
+```nix
+services.opennutrition.installTools = true;
+```
+
+Because interactive shells do not inherit the systemd unit's environment or `LoadCredential`
+secret, export `DATABASE_URL` (and `PGPASSWORD` when using `database.passwordFile`) when running
+the tools.
+
+**Seed the bundled baseline data** (USDA Foundation Foods + NIH DSLD supplement labels):
+
+```bash
+ssh root@nix-host '
+  set -euo pipefail
+  export DATABASE_URL="postgres://opennutrition@127.0.0.1:5432/opennutrition"
+  export PGPASSWORD="$(cat /run/agenix/opennutrition-db)"
+  opennutrition-seed
+'
+```
+
+**Import USDA FoodData Central datasets** (download and unpack locally, copy to a temp directory
+on the host, import, and clean up):
+
+```bash
+wget https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_sr_legacy_food_json_2018-04.zip
+wget https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_survey_food_json_2024-10-31.zip
+
+unzip FoodData_Central_sr_legacy_food_json_2018-04.zip
+unzip FoodData_Central_survey_food_json_2024-10-31.zip
+
+tmpdir=$(ssh root@nix-host 'mktemp -d')
+scp ./FoodData_Central_sr_legacy_food_json_2018-04.json root@nix-host:"${tmpdir}/"
+scp ./surveyDownload.json root@nix-host:"${tmpdir}/"
+
+ssh root@nix-host "
+  set -euo pipefail
+  export DATABASE_URL='postgres://opennutrition@127.0.0.1:5432/opennutrition'
+  export PGPASSWORD=\"\$(cat /run/agenix/opennutrition-db)\"
+  opennutrition-import-usda '${tmpdir}/FoodData_Central_sr_legacy_food_json_2018-04.json'
+  opennutrition-import-usda '${tmpdir}/surveyDownload.json'
+  rm -rf '${tmpdir}'
+"
+```
+
+Once seeding and imports are complete, set `services.opennutrition.installTools = false;` and
+rebuild to take the one-off tools back off `PATH` (migrations continue to run automatically on
+boot).
+
+### Backups and updates
 
 The PostgreSQL database (local mode) lives in `/var/lib/postgresql/<version>` and the retained uploads in
 `/var/lib/opennutrition/uploads` (by default nothing is kept — photos are deleted right away unless a user

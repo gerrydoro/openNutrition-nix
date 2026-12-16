@@ -63,10 +63,10 @@ let
       "postgres://${cfg.database.user}${dbPasswordInUrl}@127.0.0.1:${toString config.services.postgresql.settings.port}/${cfg.database.name}";
 
   # The oneshot that stores the role's SCRAM verifier at activation, as the
-  # postgres system user (peer auth on the socket). Where the password comes
-  # from reaches the script through its environment (OPENNUTRITION_DB_*) rather
-  # than baked into it, so the wiring is visible in the evaluated config — and a
-  # passwordFile has to be readable by the postgres user.
+  # postgres system user (peer auth on the socket). When database.passwordFile
+  # is set, systemd passes it via LoadCredential so root reads the secret and
+  # exposes it at $CREDENTIALS_DIRECTORY/db-password without needing special
+  # file ownership.
   dbPasswordScript = pkgs.writeShellApplication {
     name = "opennutrition-db-password";
     # The unit runs as the postgres system user, whose PATH is systemd's
@@ -74,8 +74,8 @@ let
     # so the client always matches the server it talks to over the socket.
     runtimeInputs = [ config.services.postgresql.finalPackage ];
     text = ''
-      if [ -n "''${OPENNUTRITION_DB_PASSWORD_FILE:-}" ]; then
-        pw="$(cat "$OPENNUTRITION_DB_PASSWORD_FILE")"
+      if [ -n "''${CREDENTIALS_DIRECTORY:-}" ] && [ -r "$CREDENTIALS_DIRECTORY/db-password" ]; then
+        pw="$(<"$CREDENTIALS_DIRECTORY/db-password")"
       else
         pw="$OPENNUTRITION_DB_PASSWORD"
       fi
@@ -89,6 +89,19 @@ let
       SQL
     '';
   };
+
+  # Export PGPASSWORD from the systemd credential before exec'ing the target
+  # binary when database.passwordFile is configured.
+  wrapWithDbPassword =
+    name: bin:
+    if cfg.database.passwordFile != "" then
+      "${pkgs.writeShellScript name ''
+        set -euo pipefail
+        export PGPASSWORD="$(<"$CREDENTIALS_DIRECTORY/db-password")"
+        exec ${bin} "$@"
+      ''}"
+    else
+      bin;
 
   # --- the unit environment ----------------------------------------------------
   # Every variable the app's config schema (src/server/config.ts) reads, mapped
@@ -210,7 +223,7 @@ let
   # systemd's StateDirectory only lives under /var/lib; a custom dataDir is
   # created by the tmpfiles rule instead (and the unit may write it through
   # ReadWritePaths).
-  defaultDataDir = builtins.toString cfg.dataDir == "/var/lib/opennutrition";
+  defaultDataDir = toString cfg.dataDir == "/var/lib/opennutrition";
 
   # The list of units the server waits for, and pulls in: the database password
   # oneshot (when a password is configured) and the migrations oneshot.
@@ -364,6 +377,17 @@ in
       '';
     };
 
+    installTools = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Add `opennutrition-tools` (`opennutrition-seed`, `opennutrition-invite`,
+        `opennutrition-import-*`, etc.) to `environment.systemPackages`. Useful
+        during initial setup for seeding and importing food databases; can be
+        disabled afterward to keep them off PATH.
+      '';
+    };
+
     environment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -380,8 +404,7 @@ in
       default = "";
       description = ''
         Path to an env file (KEY=VALUE per line) read by the opennutrition
-        systemd unit. Mutually exclusive with environment. With
-        `database.passwordFile` set, that file is read too.
+        systemd unit. Mutually exclusive with environment.
       '';
     };
 
@@ -437,11 +460,10 @@ in
         default = "";
         example = "/run/agenix/opennutrition-db-password";
         description = ''
-          Path to an env-format file (PGPASSWORD=... — a sops-nix template or
-          agenix secret) holding the local role's password. The app reads it as
-          PGPASSWORD, and the boot-time oneshot that stores the role's SCRAM
-          verifier runs as the postgres user, so that user must be able to read
-          the file.
+          Path to a file containing the raw password for the local role (e.g.
+          an agenix or sops-nix secret). Loaded via systemd LoadCredential for
+          the server, migrations, and role-password oneshot, so the file only
+          needs to be readable by root.
         '';
       };
 
@@ -783,7 +805,7 @@ in
             environment = cfg.environment // appEnv;
             serviceConfig = lib.mkMerge [
               {
-                ExecStart = "${packages.opennutrition}/bin/opennutrition";
+                ExecStart = wrapWithDbPassword "opennutrition-start" "${packages.opennutrition}/bin/opennutrition";
                 User = "opennutrition";
                 Group = "opennutrition";
                 Restart = "on-failure";
@@ -796,16 +818,17 @@ in
                 StateDirectoryMode = "0750";
               })
               {
-                # The operator's env-file escape hatch, plus the database
-                # password file (PGPASSWORD=...) when one is configured.
-                EnvironmentFile =
-                  lib.optional (cfg.environmentFile != "") cfg.environmentFile
-                  ++ lib.optional (cfg.database.passwordFile != "") cfg.database.passwordFile;
+                EnvironmentFile = lib.optional (cfg.environmentFile != "") cfg.environmentFile;
+                LoadCredential = lib.optional (cfg.database.passwordFile != "") "db-password:${cfg.database.passwordFile}";
               }
             ];
           };
 
           networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];
+
+          environment.systemPackages = lib.mkIf cfg.installTools [
+            packages.opennutrition-tools
+          ];
 
           # The migrations oneshot: the same package.json script the Docker
           # tools image runs (`npm run db:migrate`), before the server starts.
@@ -817,7 +840,7 @@ in
             ]
             ++ lib.optional cfg.database.createLocally "postgresql-setup.service"
             ++ lib.optional (cfg.database.createLocally && dbPasswordAuth) "opennutrition-db-password.service";
-            wants = lib.optional (
+            requires = lib.optional (
               cfg.database.createLocally && dbPasswordAuth
             ) "opennutrition-db-password.service";
             environment = appEnv;
@@ -826,8 +849,10 @@ in
               RemainAfterExit = true;
               User = "opennutrition";
               Group = "opennutrition";
-              ExecStart = "${packages.opennutrition-tools}/bin/opennutrition-migrate";
+              ExecStart = wrapWithDbPassword "opennutrition-migrate-start" "${packages.opennutrition-tools}/bin/opennutrition-migrate";
               ReadWritePaths = [ cfg.dataDir ];
+              EnvironmentFile = lib.optional (cfg.environmentFile != "") cfg.environmentFile;
+              LoadCredential = lib.optional (cfg.database.passwordFile != "") "db-password:${cfg.database.passwordFile}";
             }
             // serviceHardening;
           };
@@ -850,9 +875,9 @@ in
             ];
             authentication = lib.mkBefore (
               if dbPasswordAuth then
-                "# openNutrition connects over TCP with a password (scram-sha-256)\nhost all all 127.0.0.1/32 scram-sha-256"
+                "# openNutrition connects over TCP with a password (scram-sha-256)\nhost ${cfg.database.name} ${cfg.database.user} 127.0.0.1/32 scram-sha-256"
               else
-                "# openNutrition: single-box mode, no password for localhost\nhost all all 127.0.0.1/32 trust"
+                "# openNutrition: single-box mode, no password for localhost\nhost ${cfg.database.name} ${cfg.database.user} 127.0.0.1/32 trust"
             );
           };
 
@@ -862,14 +887,12 @@ in
           systemd.services.opennutrition-db-password = lib.mkIf dbPasswordAuth {
             description = "Set the openNutrition PostgreSQL role password";
             after = [ "postgresql-setup.service" ];
+            requires = [ "postgresql-setup.service" ];
             environment = {
               OPENNUTRITION_DB_ROLE = cfg.database.user;
             }
             // lib.optionalAttrs (cfg.database.password != "") {
               OPENNUTRITION_DB_PASSWORD = cfg.database.password;
-            }
-            // lib.optionalAttrs (cfg.database.passwordFile != "") {
-              OPENNUTRITION_DB_PASSWORD_FILE = cfg.database.passwordFile;
             };
             serviceConfig = {
               Type = "oneshot";
@@ -877,6 +900,7 @@ in
               User = "postgres";
               Group = "postgres";
               ExecStart = "${dbPasswordScript}/bin/opennutrition-db-password";
+              LoadCredential = lib.optional (cfg.database.passwordFile != "") "db-password:${cfg.database.passwordFile}";
             }
             // serviceHardening;
           };
